@@ -8,6 +8,7 @@ import com.cong.fishisland.common.exception.BusinessException;
 import com.cong.fishisland.model.dto.chat.SendMessageRequest;
 import com.cong.fishisland.model.entity.chat.RoomMessage;
 import com.cong.fishisland.model.entity.user.User;
+import com.cong.fishisland.model.entity.user.ChatBubbleProduct;
 import com.cong.fishisland.model.entity.user.UserPoints;
 import com.cong.fishisland.model.vo.IpLocationVO;
 import com.cong.fishisland.model.vo.user.UserMuteVO;
@@ -16,6 +17,8 @@ import com.cong.fishisland.model.ws.request.MessageWrapper;
 import com.cong.fishisland.model.ws.response.WSBaseResp;
 import com.cong.fishisland.service.impl.chat.HttpChatMessageService;
 import com.cong.fishisland.service.impl.chat.ChatSenderLocationResolver;
+import com.cong.fishisland.service.impl.user.ChatBubbleService;
+import com.cong.fishisland.websocket.event.BigFishChatEvent;
 import com.cong.fishisland.websocket.service.WebSocketService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -45,6 +48,7 @@ class HttpChatMessageServiceTest {
     IpLocationService ips;
     WebSocketService socket;
     HttpChatMessageService service;
+    ChatBubbleService chatBubbles;
     User user;
     UserMuteVO mute;
     Map<String, String> cache;
@@ -97,10 +101,24 @@ class HttpChatMessageServiceTest {
         ChatSenderLocationResolver resolver=mock(ChatSenderLocationResolver.class);
         when(resolver.cachedOrSchedule("192.0.2.1")).thenReturn(location);
         publisher=mock(ApplicationEventPublisher.class);
-        service=new HttpChatMessageService(users,points,messages,mutes,vips,resolver,socket,publisher,words,redis);
+        chatBubbles=mock(ChatBubbleService.class);
+        service=new HttpChatMessageService(users,points,messages,mutes,vips,resolver,socket,publisher,words,redis,chatBubbles);
     }
     SendMessageRequest input() {
         SendMessageRequest input=new SendMessageRequest(); input.setContent("合成正文");input.setClientMessageId("synthetic-client-id-123");return input;
+    }
+    @Test void outgoingBubbleSnapshotIsSavedAndRetryKeepsOriginalStyle() {
+        ChatBubbleProduct product = new ChatBubbleProduct("kite", "风筝", 425,
+                "https://assets.test/kite.svg", "https://assets.test/kite-dark.svg", "theme");
+        when(chatBubbles.activeStyle(123L)).thenReturn(product);
+        assertEquals("kite", service.send(input(), "").getMessage().getBubbleId());
+        Message saved = JSON.parseObject(stored.getMessageJson(), MessageWrapper.class).getMessage();
+        assertEquals("kite", saved.getBubbleId());
+        assertEquals(product.artwork(), saved.getBubbleArtwork());
+        when(chatBubbles.activeStyle(123L)).thenReturn(null);
+        when(messages.getOne(any(LambdaQueryWrapper.class))).thenReturn(stored);
+        assertEquals(saved, service.send(input(), "").getMessage());
+        verify(chatBubbles, times(1)).activeStyle(123L);
     }
     SendMessageRequest poke(String suffix) {
         User target=new User();target.setId(456L);target.setUserName("被戳岛友");target.setPokeSuffix(suffix);
@@ -126,6 +144,27 @@ class HttpChatMessageServiceTest {
         input.setClientMessageId("another-synthetic-id-123");
         assertThrows(BusinessException.class,()->service.send(input,""));
         verify(messages,times(1)).save(any());
+    }
+    @Test void bigFishPokePersistsCanonicalActorWithoutLookingUpAUser() {
+        SendMessageRequest input = input();
+        input.setContent("");
+        input.setPokeTargetId("-2");
+        Message message = service.send(input, "").getMessage();
+        assertEquals("123", message.getSender().getId());
+        assertEquals("-2", message.getPoke().getTargetId());
+        assertEquals("大肥鱼", message.getPoke().getTargetName());
+        assertEquals("", message.getPoke().getSuffix());
+        assertEquals("合成昵称拍了拍「大肥鱼」", message.getContent());
+        when(messages.getOne(any(LambdaQueryWrapper.class))).thenReturn(stored);
+        assertEquals(message, service.send(input, "").getMessage());
+        input.setClientMessageId("another-synthetic-id-123");
+        assertThrows(BusinessException.class, () -> service.send(input, ""));
+        input.setPokeTargetId("-1");
+        assertThrows(BusinessException.class, () -> service.send(input, ""));
+        verify(users, never()).getById(any());
+        verify(messages, times(1)).save(any());
+        verify(socket, times(2)).sendToAllOnline(any());
+        verifyNoInteractions(publisher);
     }
     @Test void pokeValidatesTargetMuteAndRejectsClientContentOrQuote() {
         SendMessageRequest input=poke("");input.setContent("forged");
@@ -165,6 +204,9 @@ class HttpChatMessageServiceTest {
         verify(socket).sendToAllOnline(capture.capture());
         assertSame(result,capture.getValue().getData());
         verify(socket,never()).sendToAllOnline(any(),any());
+        ArgumentCaptor<BigFishChatEvent> bigFish = ArgumentCaptor.forClass(BigFishChatEvent.class);
+        verify(publisher).publishEvent(bigFish.capture());
+        assertEquals(user.getUserName(), bigFish.getValue().getUserName());
         org.mockito.InOrder order=inOrder(messages,socket);order.verify(messages).save(any());order.verify(socket).sendToAllOnline(any());
         when(messages.getOne(any(LambdaQueryWrapper.class))).thenReturn(stored);
         assertEquals(result.getMessage().getId(),service.send(input(),"192.0.2.1").getMessage().getId());

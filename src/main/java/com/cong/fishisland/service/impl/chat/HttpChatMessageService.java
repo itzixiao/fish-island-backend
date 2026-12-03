@@ -17,8 +17,10 @@ import com.cong.fishisland.model.ws.request.MessageWrapper;
 import com.cong.fishisland.model.ws.request.Sender;
 import com.cong.fishisland.model.ws.response.WSBaseResp;
 import com.cong.fishisland.service.*;
+import com.cong.fishisland.service.impl.user.ChatBubbleService;
 import com.cong.fishisland.websocket.event.AddSpeakPointEvent;
 import com.cong.fishisland.websocket.event.AIAnswerEvent;
+import com.cong.fishisland.websocket.event.BigFishChatEvent;
 import com.cong.fishisland.websocket.service.WebSocketService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -57,6 +59,7 @@ public class HttpChatMessageService {
     private final ApplicationEventPublisher publisher;
     private final StringSearch wordsUtil;
     private final RedissonClient redisson;
+    private final ChatBubbleService chatBubbles;
     // Keep the existing sequence and reservation keys; all numeric IDs remain below 2^53.
     private static final String RESERVE_ID =
             "local id = redis.call('GET', KEYS[1]); " +
@@ -119,13 +122,19 @@ public class HttpChatMessageService {
             if (input.getPokeTargetId() != null) {
                 RBucket<String> cooldown = redisson.getBucket("chat:poke:" + user.getId() + ":cooldown");
                 if (cooldown.isExists()) throw new BusinessException(ErrorCode.OPERATION_ERROR, "戳得太快啦，请稍后再试");
-                User target = userService.getById(Long.valueOf(input.getPokeTargetId()));
-                if (target == null || UserConstant.BAN_ROLE.equals(target.getUserRole()))
-                    throw new BusinessException(ErrorCode.PARAMS_ERROR, "该用户暂不可戳");
                 Poke poke = new Poke();
-                poke.setTargetId(target.getId().toString());
-                poke.setTargetName(StringUtils.hasText(target.getUserName()) ? target.getUserName() : "岛友");
-                poke.setSuffix(wordsUtil.Replace(target.getPokeSuffix() == null ? "" : target.getPokeSuffix()));
+                String targetId = input.getPokeTargetId();
+                poke.setTargetId(targetId);
+                if (UserConstant.BIG_FISH_ID.equals(targetId)) {
+                    poke.setTargetName(UserConstant.BIG_FISH_NAME);
+                    poke.setSuffix("");
+                } else {
+                    User target = userService.getById(Long.valueOf(targetId));
+                    if (target == null || UserConstant.BAN_ROLE.equals(target.getUserRole()))
+                        throw new BusinessException(ErrorCode.PARAMS_ERROR, "该用户暂不可戳");
+                    poke.setTargetName(StringUtils.hasText(target.getUserName()) ? target.getUserName() : "岛友");
+                    poke.setSuffix(wordsUtil.Replace(target.getPokeSuffix() == null ? "" : target.getPokeSuffix()));
+                }
                 message.setPoke(poke);
                 message.setContent(user.getUserName() + "拍了拍「" + poke.getTargetName() + "」" + poke.getSuffix());
             } else {
@@ -136,6 +145,9 @@ public class HttpChatMessageService {
             message.setRoomId("-1");
             message.setTimestamp(Instant.now().toString());
             message.setSender(sender(user, ip));
+            if (message.getPoke() == null) {
+                message.applyBubble(chatBubbles.activeStyle(user.getId()));
+            }
             if (input.getQuotedMessageId() != null) {
                 RoomMessage original = find(input.getQuotedMessageId());
                 if (original == null) throw new BusinessException(ErrorCode.PARAMS_ERROR, "引用消息不存在或已撤回");
@@ -161,6 +173,8 @@ public class HttpChatMessageService {
                 if (message.getPoke() == null) {
                     publisher.publishEvent(new AddSpeakPointEvent(this, user.getId().toString()));
                     if (message.getContent().contains("@摸鱼助手")) publisher.publishEvent(new AIAnswerEvent(this, wrapper));
+                    publisher.publishEvent(new BigFishChatEvent(messageId, user.getId(), user.getUserName(), message.getContent(),
+                            message.getQuotedMessage() == null ? null : message.getQuotedMessage().getContent()));
                 }
             } catch (RuntimeException ignored) {
                 log.warn("Chat side effect failed after message persistence");
@@ -195,9 +209,11 @@ public class HttpChatMessageService {
 
     private void validate(SendMessageRequest input) {
         if (input != null && input.getPokeTargetId() != null) {
-            if (!input.getPokeTargetId().matches("[1-9][0-9]{0,18}")
-                    || (input.getPokeTargetId().length() == 19 && input.getPokeTargetId().compareTo(Long.toString(Long.MAX_VALUE)) > 0)
-                    || input.getQuotedMessageId() != null || StringUtils.hasText(input.getContent())
+            String targetId = input.getPokeTargetId();
+            boolean validTarget = UserConstant.BIG_FISH_ID.equals(targetId)
+                    || (targetId.matches("[1-9][0-9]{0,18}")
+                    && (targetId.length() < 19 || targetId.compareTo(Long.toString(Long.MAX_VALUE)) <= 0));
+            if (!validTarget || input.getQuotedMessageId() != null || StringUtils.hasText(input.getContent())
                     || input.getClientMessageId() == null || !input.getClientMessageId().matches("[a-zA-Z0-9-]{16,64}"))
                 throw new BusinessException(ErrorCode.PARAMS_ERROR, "戳一戳参数不合法");
             return;

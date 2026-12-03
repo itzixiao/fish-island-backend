@@ -1,6 +1,8 @@
 package com.cong.fishisland.service.impl.chat;
 
 import com.alibaba.fastjson.JSON;
+import com.baomidou.mybatisplus.core.toolkit.IdWorker;
+import com.cong.fishisland.constant.UserConstant;
 import com.cong.fishisland.model.entity.chat.RoomMessage;
 import com.cong.fishisland.model.enums.MessageTypeEnum;
 import com.cong.fishisland.model.ws.request.Message;
@@ -13,14 +15,17 @@ import lombok.RequiredArgsConstructor;
 import org.jetbrains.annotations.NotNull;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.Collections;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * 摸鱼助手消息广播与持久化
+ * 群聊机器人消息广播与持久化
  */
 @Service
 @RequiredArgsConstructor
 public class RobotChatMessageService {
+    private static final int BIG_FISH_EMOTICON_PERCENT = 30;
 
     private final WebSocketService webSocketService;
     private final RoomMessageService roomMessageService;
@@ -30,12 +35,38 @@ public class RobotChatMessageService {
     }
 
     public void saveAiReply(MessageWrapper messageWrapper) {
+        saveReply(messageWrapper, Long.parseLong(UserConstant.ROBOT_ID));
+    }
+
+    public Message saveBigFishReply(String text, String emoticonKeyword) {
+        return saveBigFishReply(text, emoticonKeyword,
+                emoticonKeyword != null && ThreadLocalRandom.current().nextInt(100) < BIG_FISH_EMOTICON_PERCENT);
+    }
+
+    Message saveBigFishReply(String text, String emoticonKeyword, boolean includeEmoticon) {
+        Message message = new Message();
+        message.setId(IdWorker.getIdStr());
+        message.setRoomId("-1");
+        message.setTimestamp(Instant.now().toString());
+        message.setSender(Sender.builder().id(UserConstant.BIG_FISH_ID).name(UserConstant.BIG_FISH_NAME).build());
+        message.setBigFish(true);
+        message.setContent(text);
+        if (includeEmoticon) message.setBigFishEmoticonKeyword(emoticonKeyword);
+        MessageWrapper wrapper = new MessageWrapper();
+        wrapper.setMessage(message);
+        if (!saveReply(wrapper, Long.parseLong(UserConstant.BIG_FISH_ID))) {
+            throw new IllegalStateException("Big fish reply was not saved");
+        }
+        return message;
+    }
+
+    private boolean saveReply(MessageWrapper messageWrapper, long senderId) {
         RoomMessage roomMessage = new RoomMessage();
-        roomMessage.setUserId(-1L);
+        roomMessage.setUserId(senderId);
         roomMessage.setRoomId(-1L);
         roomMessage.setMessageJson(JSON.toJSONString(messageWrapper));
         roomMessage.setMessageId(messageWrapper.getMessage().getId());
-        roomMessageService.save(roomMessage);
+        return roomMessageService.save(roomMessage);
     }
 
     public void sendAndSaveAiReply(String answer, Message quotedMessage) {

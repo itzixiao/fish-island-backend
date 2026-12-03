@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.cong.fishisland.model.entity.user.UserFollow;
 import com.cong.fishisland.model.vo.user.UserFollowVO;
+import com.cong.fishisland.model.vo.user.UserFollowRelationshipVO;
 
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,9 @@ public interface UserFollowService extends IService<UserFollow> {
      */
     Page<UserFollowVO> listMyFollowers(int current, int pageSize);
 
+    /** 按指定用户查询关注或粉丝列表，仅登录后可读。 */
+    Page<UserFollowVO> listUserFollows(long ownerId, boolean following, int current, int pageSize);
+
     /**
      * 判断当前登录用户是否已关注指定用户
      *
@@ -48,6 +52,10 @@ public interface UserFollowService extends IService<UserFollow> {
      * @return true=已关注
      */
     boolean isFollowing(String followUserId);
+
+    UserFollowRelationshipVO followRelationship(String followUserId);
+
+    void addFollow(String followUserId);
 
     /**
      * 批量统计多个用户各自的关注数

@@ -7,6 +7,7 @@ import com.cong.fishisland.common.ErrorCode;
 import com.cong.fishisland.common.exception.BusinessException;
 import com.cong.fishisland.common.exception.ThrowUtils;
 import com.cong.fishisland.constant.ActionTypeConstant;
+import com.cong.fishisland.constant.DailyPointCounter;
 import com.cong.fishisland.constant.PointConstant;
 import com.cong.fishisland.constant.SourceTypeConstant;
 import com.cong.fishisland.constant.VipTypeConstant;
@@ -20,6 +21,7 @@ import com.cong.fishisland.service.UserPointsRecordService;
 import com.cong.fishisland.service.UserPointsService;
 import com.cong.fishisland.mapper.user.UserPointsMapper;
 import com.cong.fishisland.service.UserSignInService;
+import com.cong.fishisland.service.user.UserLevelRules;
 import com.cong.fishisland.utils.RedisUtils;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -56,9 +58,7 @@ public class UserPointsServiceImpl extends ServiceImpl<UserPointsMapper, UserPoi
     private UserSignInService userSignInService;
 
     private static final String SIGN_IN_KEY_PREFIX = "user:signin:";
-    private static final String SPEAK_KEY_PREFIX = "user:speak:";
     private static final String USER_POINTS_LOCK_PREFIX = "user:points:lock:";
-    private static final int MAX_DAILY_SPEAK_POINTS = 10;
     private static final long POINTS_LOCK_WAIT_SECONDS = 5;
     private static final long POINTS_LOCK_LEASE_SECONDS = 10;
     /** 大额积分变动通知接收人（管理员） */
@@ -169,30 +169,20 @@ public class UserPointsServiceImpl extends ServiceImpl<UserPointsMapper, UserPoi
     }
 
     public int calculateLevel(int points) {
-        // 等级对应的积分范围 (起始积分)
-        int[] thresholds = {0, 125, 300, 600, 1100, 2100, 4100, 6000, 8000, 10000, 12000, 14000, 16000, 18000};
-
-        for (int i = thresholds.length - 1; i >= 0; i--) {
-            if (points >= thresholds[i]) {
-                // 级别从 1 开始
-                return i + 1;
-            }
-        }
-        // 默认返回 1 级（防止异常情况）
-        return 1;
+        return UserLevelRules.levelAtPoints(points);
     }
 
     @Override
     public void addSpeakPoint(Long userId) {
         // **发言积分**
-        String speakKey = SPEAK_KEY_PREFIX + userId + ":" + LocalDate.now();
+        String speakKey = DailyPointCounter.SPEAK.key(userId, LocalDate.now());
 
         // 获取当前用户今日的发言积分总数
         Integer currentSpeakPoints = Optional.ofNullable(RedisUtils.get(speakKey))
                 .map(Integer::parseInt)
                 .orElse(0);
 
-        if (currentSpeakPoints >= MAX_DAILY_SPEAK_POINTS) {
+        if (currentSpeakPoints >= DailyPointCounter.SPEAK.limit) {
             // 超过每日上限
             return;
         }
@@ -359,7 +349,7 @@ public class UserPointsServiceImpl extends ServiceImpl<UserPointsMapper, UserPoi
         ThrowUtils.throwIf(userPoints == null, ErrorCode.NOT_FOUND_ERROR, "积分信息不存在");
         int total = userPoints.getPoints() == null ? 0 : userPoints.getPoints();
         int used = userPoints.getUsedPoints() == null ? 0 : userPoints.getUsedPoints();
-        ThrowUtils.throwIf(total - used < requiredPoints, ErrorCode.OPERATION_ERROR, "积分不足");
+        ThrowUtils.throwIf((long) total - used < requiredPoints, ErrorCode.OPERATION_ERROR, "积分不足");
     }
 
     public boolean isUserVip(Long userId) {

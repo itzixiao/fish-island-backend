@@ -12,9 +12,11 @@ import com.cong.fishisland.mapper.user.UserMapper;
 import com.cong.fishisland.model.entity.user.User;
 import com.cong.fishisland.model.entity.user.UserFollow;
 import com.cong.fishisland.model.vo.user.UserFollowVO;
+import com.cong.fishisland.model.vo.user.UserFollowRelationshipVO;
 import com.cong.fishisland.service.UserFollowService;
 import com.cong.fishisland.service.event.EventRemindHandler;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -46,21 +48,9 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
     @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean toggleFollow(String followUserIdStr) {
-        ThrowUtils.throwIf(followUserIdStr == null, ErrorCode.PARAMS_ERROR, "被关注用户ID不合法");
-        Long followUserId;
-        try {
-            followUserId = Long.parseLong(followUserIdStr);
-        } catch (NumberFormatException e) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "被关注用户ID不合法");
-        }
-        ThrowUtils.throwIf(followUserId <= 0, ErrorCode.PARAMS_ERROR, "被关注用户ID不合法");
-
-        Long loginUserId = Long.parseLong(StpUtil.getLoginId().toString());
-        ThrowUtils.throwIf(loginUserId.equals(followUserId), ErrorCode.PARAMS_ERROR, "不能关注自己");
-
-        // 被关注用户必须存在
-        User targetUser = userMapper.selectById(followUserId);
-        ThrowUtils.throwIf(targetUser == null, ErrorCode.NOT_FOUND_ERROR, "用户不存在");
+        long followUserId = parseTargetId(followUserIdStr);
+        long loginUserId = StpUtil.getLoginIdAsLong();
+        validateTarget(loginUserId, followUserId);
 
         // 查询是否已关注
         UserFollow existing = this.baseMapper.selectOne(
@@ -74,45 +64,76 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
             this.baseMapper.deleteById(existing.getId());
             log.info("[UserFollow] 取消关注，userId={}, followUserId={}", loginUserId, followUserId);
             return false;
-        } else {
-            // 未关注 → 新增关注
-            UserFollow follow = new UserFollow();
-            follow.setUserId(loginUserId);
-            follow.setFollowUserId(followUserId);
-            this.save(follow);
-            log.info("[UserFollow] 新增关注，userId={}, followUserId={}", loginUserId, followUserId);
-            // 异步发送关注事件提醒
-            eventRemindHandler.handleFollow(loginUserId, followUserId);
-            return true;
         }
+        insertFollow(loginUserId, followUserId);
+        return true;
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void addFollow(String followUserIdStr) {
+        long followUserId = parseTargetId(followUserIdStr);
+        long loginUserId = StpUtil.getLoginIdAsLong();
+        validateTarget(loginUserId, followUserId);
+        if (!isFollowing(loginUserId, followUserId)) {
+            insertFollow(loginUserId, followUserId);
+        }
+    }
+
+    private void validateTarget(long loginUserId, long followUserId) {
+        ThrowUtils.throwIf(loginUserId == followUserId, ErrorCode.PARAMS_ERROR, "不能关注自己");
+        User targetUser = userMapper.selectById(followUserId);
+        ThrowUtils.throwIf(targetUser == null, ErrorCode.NOT_FOUND_ERROR, "用户不存在");
+    }
+
+    private void insertFollow(long loginUserId, long followUserId) {
+        UserFollow follow = new UserFollow();
+        follow.setUserId(loginUserId);
+        follow.setFollowUserId(followUserId);
+        try {
+            this.baseMapper.insert(follow);
+        } catch (DuplicateKeyException alreadyFollowing) {
+            return;
+        }
+        log.info("[UserFollow] 新增关注，userId={}, followUserId={}", loginUserId, followUserId);
+        eventRemindHandler.handleFollow(loginUserId, followUserId);
     }
 
     @Override
     public Page<UserFollowVO> listMyFollowing(int current, int pageSize) {
         Long loginUserId = Long.parseLong(StpUtil.getLoginId().toString());
-
-        Page<UserFollow> followPage = this.page(
-                new Page<>(current, pageSize),
-                new LambdaQueryWrapper<UserFollow>()
-                        .eq(UserFollow::getUserId, loginUserId)
-                        .orderByDesc(UserFollow::getCreateTime)
-        );
-
-        return convertToUserFollowVOPage(followPage, loginUserId, true);
+        return listFollows(loginUserId, true, current, pageSize, true);
     }
 
     @Override
     public Page<UserFollowVO> listMyFollowers(int current, int pageSize) {
         Long loginUserId = Long.parseLong(StpUtil.getLoginId().toString());
+        return listFollows(loginUserId, false, current, pageSize, true);
+    }
 
+    @Override
+    public Page<UserFollowVO> listUserFollows(long ownerId, boolean following, int current, int pageSize) {
+        long viewerId = Long.parseLong(StpUtil.getLoginId().toString());
+        ThrowUtils.throwIf(ownerId <= 0 || current < 1 || pageSize < 1 || pageSize > 50,
+                ErrorCode.PARAMS_ERROR, "用户或分页参数不合法");
+        if (ownerId != viewerId) {
+            long ownerCount = userMapper.selectCount(new LambdaQueryWrapper<User>().eq(User::getId, ownerId));
+            ThrowUtils.throwIf(ownerCount == 0, ErrorCode.NOT_FOUND_ERROR, "用户不存在");
+        }
+        return listFollows(ownerId, following, current, pageSize, ownerId == viewerId);
+    }
+
+    private Page<UserFollowVO> listFollows(long ownerId, boolean following, int current,
+                                           int pageSize, boolean includeFollowTime) {
         Page<UserFollow> followPage = this.page(
                 new Page<>(current, pageSize),
                 new LambdaQueryWrapper<UserFollow>()
-                        .eq(UserFollow::getFollowUserId, loginUserId)
-                        .orderByDesc(UserFollow::getCreateTime)
+                        .eq(following ? UserFollow::getUserId : UserFollow::getFollowUserId, ownerId)
+                        .inSql(following ? UserFollow::getFollowUserId : UserFollow::getUserId,
+                                "SELECT id FROM `user` WHERE isDelete = 0")
+                        .orderByDesc(UserFollow::getCreateTime, UserFollow::getId)
         );
-
-        return convertToUserFollowVOPage(followPage, loginUserId, false);
+        return convertToUserFollowVOPage(followPage, ownerId, following, includeFollowTime);
     }
 
     @Override
@@ -120,16 +141,30 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
         if (!StpUtil.isLogin()) {
             return false;
         }
-        Long followUserId;
+        return isFollowing(StpUtil.getLoginIdAsLong(), parseTargetId(followUserIdStr));
+    }
+
+    @Override
+    public UserFollowRelationshipVO followRelationship(String targetId) {
+        long viewer = StpUtil.getLoginIdAsLong();
+        long target = parseTargetId(targetId);
+        return new UserFollowRelationshipVO(isFollowing(viewer, target), isFollowing(target, viewer));
+    }
+
+    private static long parseTargetId(String targetId) {
         try {
-            followUserId = Long.parseLong(followUserIdStr);
+            long id = Long.parseLong(targetId);
+            ThrowUtils.throwIf(id <= 0, ErrorCode.PARAMS_ERROR, "被关注用户ID不合法");
+            return id;
         } catch (NumberFormatException e) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "被关注用户ID不合法");
         }
-        Long loginUserId = Long.parseLong(StpUtil.getLoginId().toString());
+    }
+
+    private boolean isFollowing(long userId, long followUserId) {
         return this.count(
                 new LambdaQueryWrapper<UserFollow>()
-                        .eq(UserFollow::getUserId, loginUserId)
+                        .eq(UserFollow::getUserId, userId)
                         .eq(UserFollow::getFollowUserId, followUserId)
         ) > 0;
     }
@@ -203,11 +238,12 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
      * 将关注记录分页转换为 VO 分页
      *
      * @param followPage  关注记录分页
-     * @param loginUserId 当前登录用户 ID
+     * @param ownerId 名单所属用户 ID
      * @param isFollowing true=查关注列表（取 followUserId），false=查粉丝列表（取 userId）
+     * @param includeFollowTime 是否为本人名单
      */
     private Page<UserFollowVO> convertToUserFollowVOPage(
-            Page<UserFollow> followPage, Long loginUserId, boolean isFollowing) {
+            Page<UserFollow> followPage, long ownerId, boolean isFollowing, boolean includeFollowTime) {
 
         Page<UserFollowVO> voPage = new Page<>(followPage.getCurrent(), followPage.getSize(), followPage.getTotal());
 
@@ -227,21 +263,19 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
         Map<Long, User> userMap = users.stream().collect(Collectors.toMap(User::getId, u -> u));
 
         // 判断互粉：两个场景方向不同
-        // 关注列表：userIds 是我关注的人，互粉 = 对方也关注了我（对方 userId in userIds，followUserId = loginUserId）
-        // 粉丝列表：userIds 是关注我的粉丝，互粉 = 我也关注了对方（我 userId = loginUserId，followUserId in userIds）
+        // 关注列表：查询哪些用户也关注了名单所属用户。
+        // 粉丝列表：查询名单所属用户已经回关了哪些粉丝。
         Set<Long> mutualIds;
         if (isFollowing) {
-            // 查"我关注的人"中谁也关注了我
             mutualIds = this.list(
                     new LambdaQueryWrapper<UserFollow>()
-                            .eq(UserFollow::getFollowUserId, loginUserId)
+                            .eq(UserFollow::getFollowUserId, ownerId)
                             .in(UserFollow::getUserId, userIds)
             ).stream().map(UserFollow::getUserId).collect(Collectors.toSet());
         } else {
-            // 查"我的粉丝"中我有没有回关
             mutualIds = this.list(
                     new LambdaQueryWrapper<UserFollow>()
-                            .eq(UserFollow::getUserId, loginUserId)
+                            .eq(UserFollow::getUserId, ownerId)
                             .in(UserFollow::getFollowUserId, userIds)
             ).stream().map(UserFollow::getFollowUserId).collect(Collectors.toSet());
         }
@@ -260,7 +294,9 @@ public class UserFollowServiceImpl extends ServiceImpl<UserFollowMapper, UserFol
                     vo.setUserAvatar(user.getUserAvatar());
                     vo.setUserProfile(user.getUserProfile());
                     vo.setAvatarFramerUrl(user.getAvatarFramerUrl());
-                    vo.setFollowTime(f.getCreateTime());
+                    if (includeFollowTime) {
+                        vo.setFollowTime(f.getCreateTime());
+                    }
                     vo.setIsMutual(mutualIds.contains(targetUserId));
                     return vo;
                 })
